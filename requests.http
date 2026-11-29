@@ -1,0 +1,24 @@
+@baseUrl = http://localhost:8000
+
+### Health check
+GET {{baseUrl}}/ping
+
+### Webhook without a signature → 400
+POST {{baseUrl}}/v1/stripe/webhooks
+Content-Type: application/json
+
+{ "id": "evt_fake", "type": "checkout.session.completed" }
+
+### Webhook with a fake signature → 400
+POST {{baseUrl}}/v1/stripe/webhooks
+Content-Type: application/json
+Stripe-Signature: t=1700000000,v1=fakesignature
+
+{ "id": "evt_fake", "type": "checkout.session.completed" }
+
+### Webhook with a wrong content type → 400
+POST {{baseUrl}}/v1/stripe/webhooks
+Content-Type: text/plain
+Stripe-Signature: t=1700000000,v1=fakesignature
+
+hello

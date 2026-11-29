@@ -5,6 +5,7 @@ import express, { Application, Request, Response } from 'express'
 import helmet from 'helmet'
 import unknownEndpoint from './middlewares/unknownEndpoint'
 import errorHandler from './middlewares/errorHandler'
+import stripeWebhooksRouter from './resources/stripe/webhooks/routes'
 
 const app: Application = express()
 
@@ -16,7 +17,8 @@ app.get('/ping', (req: Request, res: Response) => {
   res.status(200).send('pong')
 })
 
-// Stripe webhooks: added in step 4 (they need the RAW body, so no JSON parser here)
+// Stripe webhooks (the route reads the RAW body itself)
+app.use('/v1/stripe/webhooks', stripeWebhooksRouter)
 
 // Handle unknown endpoints
 app.use('*', unknownEndpoint)
