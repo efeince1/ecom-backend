@@ -3,6 +3,7 @@ import Stripe from 'stripe'
 import config from '../../../common/config'
 import logger from '../../../common/logger'
 import stripe from '../../../common/stripe'
+import { EventHandler, eventHandlers } from './handlers'
 
 // POST /v1/stripe/webhooks
 const receiveEvent = async (req: Request, res: Response) => {
@@ -26,8 +27,24 @@ const receiveEvent = async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Invalid signature' })
   }
 
-  // 4. Verified. Step 5: hand the event to the right service.
   logger.info({ eventId: event.id, type: event.type }, 'Stripe event received')
+
+  // 4. Find the handler for this event type
+  const handler = eventHandlers[event.type] as EventHandler | undefined
+
+  if (!handler) {
+    // Not an event we care about: answer 200 so Stripe doesn't keep retrying it
+    logger.debug({ eventId: event.id, type: event.type }, 'Unhandled Stripe event type')
+    return res.status(200).json({ received: true })
+  }
+
+  // 5. Run it. If it fails, answer 500 so Stripe retries the event later (nothing gets lost)
+  try {
+    await handler(event)
+  } catch (error) {
+    logger.error({ err: error, eventId: event.id, type: event.type }, 'Failed to handle Stripe event')
+    return res.status(500).json({ error: 'Failed to handle event' })
+  }
 
   res.status(200).json({ received: true })
 }
