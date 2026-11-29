@@ -5,7 +5,7 @@ import logger from '../../common/logger'
 
 async function handleProductUpdated(product: Stripe.Product) {
   logger.info(
-    { productId: product.id, mongoId: product.metadata.mongoId, name: product.name, active: product.active },
+    { productId: product.id, mongoId: product.metadata.mongoId, productName: product.name, active: product.active },
     'Product updated in Stripe (placeholder)',
   )
   // TODO (DB): if the change came from the Stripe Dashboard, sync name and active status to MongoDB.
