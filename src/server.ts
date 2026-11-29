@@ -1,14 +1,12 @@
-import app from './app'
-import * as os from 'os'
-import logger from './common/logger'
-import mongodb from './services/db'
-
-// to use env variables
+// Load env variables before anything else
 import './common/env'
 
-const PORT = process.env.PORT
+import * as os from 'os'
+import app from './app'
+import logger from './common/logger'
+
+const PORT = process.env.PORT || 8000
 
 app.listen(PORT, () => {
   logger.info(`up and running in ${process.env.NODE_ENV || 'development'} @: ${os.hostname()} on port ${PORT}`)
-  mongodb.Connection
 })
