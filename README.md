@@ -1,124 +1,124 @@
-# Create Express TypeScript Starter
+# ecom-backend
 
-Create Express TypeScript Starter is a boilerplate project designed to help you quickly set up a new Express.js project with TypeScript. It includes pre-configured settings and dependencies for a seamless development experience.
+Node.js + Express backend for the **MiniCommerce** e-commerce app.
+It receives **Stripe webhooks**, verifies them and routes each event to a service.
 
-## Table of Contents
+> Lesson 42: services are placeholders. They only log what they would do.
+> The database and email connections come in the next lessons.
 
-- [Getting Started](#getting-started)
-- [Usage](#usage)
-- [Customization](#customization)
-- [Custom Folder Structure](#custom-folder-structure)
-- [Features](#features)
-- [Contributing](#contributing)
-- [Credits](#credits)
-- [License](#license)
+## Tech stack
 
+Express 4 · TypeScript · Stripe Node SDK · Pino · Jest + Supertest · ESLint + Prettier · Husky · GitHub Actions
 
-## Getting Started
+## Routes
 
-To get started with Create Express TypeScript Starter, follow these steps:
+| Method | Path | Description |
+|---|---|---|
+| GET | `/ping` | Health check, returns `pong` |
+| POST | `/v1/stripe/webhooks` | Stripe webhook endpoint (raw body + signature verification) |
 
-1. Use `npx` to create a new project based on the starter:
+### Webhook responses
 
-   ```sh
-   npx @easy-starters/create-express-ts-starter your_project_name
-   ```
-   This command will create a new directory with the specified name (your_repo_name), set up the project inside it, and install all the dependencies.
-2. Navigate into the newly created directory:
+| Situation | Status |
+|---|---|
+| Missing / invalid signature, or body is not raw JSON | `400` |
+| Event handled successfully | `200 { received: true }` |
+| Event type not handled by this app | `200` (so Stripe does not retry) |
+| A service throws | `500` (so Stripe retries the event later) |
 
-   ```sh
-   cd your_project_name
-   ```
-3. Change some values in package.json to meet your project needs. You can modify the project name, description, author, and other configurations as necessary.
-4. Create `.env` file using the provided example in `.env.example`.
-5. Customize the README file to provide information specific to your project.
-6. Start the development server:
+## Handled events
 
-   ```sh
-   npm run dev
-   ```
+| Event | Service | What it will do |
+|---|---|---|
+| `checkout.session.completed` | checkout | Fulfill the order (if paid) |
+| `checkout.session.async_payment_succeeded` | checkout | Fulfill a delayed payment |
+| `checkout.session.async_payment_failed` | checkout | Mark the order as failed |
+| `checkout.session.expired` | checkout | Clean up an abandoned checkout |
+| `charge.refunded` | payments | Mark the order as refunded |
+| `payment_intent.payment_failed` | payments | Record the failed payment |
+| `charge.dispute.created` | payments | Alert the admin about a dispute |
+| `product.updated` | catalog | Sync the product (via `metadata.mongoId`) |
+| `product.deleted` | catalog | Deactivate the product |
+| `price.created` | catalog | Sync the new price |
 
+The table lives in `src/resources/stripe/webhooks/handlers.ts`. To handle a new event,
+add it there **and** to the `stripe:listen` script (a test checks they stay in sync).
 
+## Project structure
 
-## Usage
+```
+src/
+  app.ts                         Express app (helmet, routes, error handling)
+  server.ts                      Starts the server
+  common/                        env, config (fail-fast), logger, stripe client
+  middlewares/                   unknownEndpoint, errorHandler
+  resources/stripe/webhooks/     routes, controller, event → handler table
+  services/
+    checkout/                    fulfillCheckout + checkout session events
+    payments/                    refunds, failed payments, disputes
+    catalog/                     product and price sync
+tests/
+  setup-env.ts                   Fake env values for tests
+  __tests__/                     health, webhooks, checkout service
+```
 
-After setting up your project, you can use the provided scripts and configuration to start developing your Express application. Here are the scripts below:
+## Getting started
 
-- **`npm run dev`:**  Start the development server with hot reloading.
+Requirements: Node.js 20+, a Stripe account (test mode) and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
 
-- **`npm run start`:**  Run the production build of the project.
+```bash
+npm install
+cp .env.example .env
+```
 
-- **`npm run test`:**  Run all tests.
+Fill in `.env`:
 
-- **`npm run test-coverage`:**  Run all tests and generate code coverage report.
+| Variable | Where to get it |
+|---|---|
+| `STRIPE_SECRET_KEY` | Stripe Dashboard → Developers → API keys (`sk_test_...`) |
+| `STRIPE_WEBHOOK_SECRET` | `stripe listen --print-secret` (`whsec_...`) |
 
-- **`npm run debug-test`:**  Run tests in debug mode with detection of open handles.
+The app refuses to start if one of them is missing.
 
-- **`npm run debug-test-coverage`:**  Run tests in debug mode with detection of open handles and generate code coverage report.
+## Running locally with Stripe CLI
 
-- **`npm run lint`:**  Run ESLint to lint TypeScript files.
+```bash
+# Terminal 1: the API
+npm run dev
 
-- **`npm run lint:fix`:**  Run ESLint to lint TypeScript files and automatically fix fixable issues.
+# Terminal 2: forward Stripe events to the API
+stripe login          # once
+npm run stripe:listen
 
-- **`npm run build`:**  Build the project for production.
+# Terminal 3: send test events
+stripe trigger checkout.session.completed
+stripe trigger charge.refunded
+stripe trigger payment_intent.payment_failed
+```
 
-- **`npm run prettier-watch`:**  Automatically format TypeScript files using Prettier on file change.
+Or pay in the MiniCommerce app with test card `4242 4242 4242 4242`.
 
-- **`npm run prettier:fix`:**  Format all TypeScript files using Prettier.
+## Tests
 
-- **`npm run prepare`:**  Trigger Husky to set up Git hooks.
+```bash
+npm test
+npm run test-coverage
+```
 
+Tests need no network, no Stripe CLI and no real keys: valid signatures are generated locally
+with `stripe.webhooks.generateTestHeaderString`, and Stripe calls are mocked.
 
-## Customization
+## Production webhook (later)
 
-Create Express TypeScript Starter can be customized to fit your specific requirements. You can modify configuration files, add or remove features, and integrate additional libraries or tools as needed.
+1. Deploy the API.
+2. Stripe Dashboard → Developers → Webhooks → **Add endpoint**: `https://<your-domain>/v1/stripe/webhooks`
+3. Subscribe only to the events in the table above.
+4. Put that endpoint's signing secret in `STRIPE_WEBHOOK_SECRET` on the server.
+   It is **different** from the CLI secret.
 
-## Custom Folder Structure
+## Security notes
 
-The project follows a customized folder structure to organize its source code and resources efficiently. Here's an overview of the folder structure:
-
-- **src/common/**: Contains common files and utilities used across the project, such as `env.ts` for managing environment variables and `logger.ts` for logging.
-- **src/resources/**: Contains resources organized by domain, with each resource folder containing `model.ts`, `interface.ts`, `controller.ts`, and `routes.ts` files for that specific resource.
-- **src/middlewares/**: Contains middleware functions used in the Express application.
-- **src/services/**: Contains configuration files and other service-related modules used in the project.
-- **src/server.ts**: Entry point for the Express server.
-- **src/app.ts**: Defines the Express application.
-
-### Additional Files
-
-- **.env.example**: Example environment variables file.
-- **.gitignore**: Git ignore rules.
-- **jest.config.js**: Jest configuration file.
-- **package.json**: Node.js dependencies and scripts.
-- **README.md**: Project documentation.
-- **tsconfig.json**: TypeScript configuration file.
-
-This folder structure provides a clear organization for the project's source code and resources, making it easier to navigate and maintain as the project grows.
-
-## Features
-
-- **TypeScript Support:** Write your Express application using TypeScript for enhanced type safety and developer productivity.
-- **Express.js Integration:** Utilize the powerful features of Express.js to build robust and scalable web applications.
-- **Mongoose Integration:** Seamlessly connect your Express application to MongoDB databases using Mongoose for data modeling and interaction.
-- **Pino Logging:** Benefit from fast and efficient logging with Pino, a low-overhead Node.js logger.
-- **Jest Testing:** Write and run tests for your application using Jest, a delightful JavaScript testing framework.
-- **Nodemon Development:** Use Nodemon for automatic server restarts during development for a smooth development experience.
-- **Prettier Formatting:** Maintain consistent code style and formatting with Prettier, an opinionated code formatter.
-- **Husky Git Hooks:** Enforce code quality and standards with Husky pre-commit hooks for linting and formatting checks.
-- **GitHub Actions CI:** Set up continuous integration with GitHub Actions to automate testing and deployment workflows.
-
-
-## Contributing
-
-Contributions to Create Express TypeScript Starter are welcome! To contribute, please follow these steps:
-
-1. Fork the repository and create a new branch.
-2. Make your changes and ensure that the code passes all tests.
-3. Submit a pull request with a clear description of the changes you've made.
-   
-## Credits
-
-Create Express TypeScript Starter was created by [Wubshet Zeleke](https://linkedin.com/in/wubshet-zeleke) and is maintained by the open-source community.
-
-## License
-Create Express TypeScript Starter is licensed under the MIT License.
+- Every webhook is signature-verified; there is no way to skip it.
+- The webhook route reads the raw body itself (`express.raw`), so the signature stays valid.
+- No customer personal data is logged; only IDs, amounts and event types.
+- `.env` is never committed; `.env.example` holds placeholders only.
