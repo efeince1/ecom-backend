@@ -24,6 +24,9 @@ const config = {
     secretKey: requireEnv('STRIPE_SECRET_KEY', 'sk_'),
     webhookSecret: requireEnv('STRIPE_WEBHOOK_SECRET', 'whsec_'),
   },
+  database: {
+    url: requireEnv('DATABASE_URL', 'mongodb'),
+  },
 }
 
 export default config
