@@ -1,0 +1,7 @@
+# Text files always use LF, on every OS (prettier expects LF; CI runs on Linux)
+* text=auto eol=lf
+
+# Binary files: never touch line endings
+*.png binary
+*.jpg binary
+*.ico binary
