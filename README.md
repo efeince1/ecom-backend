@@ -1,124 +1,155 @@
 # ecom-backend
 
-Node.js + Express backend for the **MiniCommerce** e-commerce app.
-It receives **Stripe webhooks**, verifies them and routes each event to a service.
+The **Stripe webhook service** of MiniCommerce (Express 4 + TypeScript).
+It verifies Stripe events and writes orders and stock to MongoDB.
 
-> Lesson 42: services are placeholders. They only log what they would do.
-> The database and email connections come in the next lessons.
+The Next.js app (ecom-app) owns the database schema. This service uses the **same MongoDB
+database** through a copy of the models it needs.
 
-## Tech stack
+## Endpoint
 
-Express 4 · TypeScript · Stripe Node SDK · Pino · Jest + Supertest · ESLint + Prettier · Husky · GitHub Actions
+`POST /v1/stripe/webhooks`: reads the raw body, and the Stripe signature is always required.
 
-## Routes
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/ping` | Health check, returns `pong` |
-| POST | `/v1/stripe/webhooks` | Stripe webhook endpoint (raw body + signature verification) |
-
-### Webhook responses
-
-| Situation | Status |
+| Situation | Response |
 |---|---|
-| Missing / invalid signature, or body is not raw JSON | `400` |
-| Event handled successfully | `200 { received: true }` |
-| Event type not handled by this app | `200` (so Stripe does not retry) |
-| A service throws | `500` (so Stripe retries the event later) |
+| Missing or invalid signature | `400` |
+| Event handled | `200 { received: true }` |
+| Event type we do not handle | `200` (so Stripe does not retry) |
+| Handling fails (e.g. database error) | `500` (so Stripe retries the event later) |
+
+`GET /ping` is a health check that returns `pong`.
 
 ## Handled events
 
-| Event | Service | What it will do |
+| Event | Effect on the order |
+|---|---|
+| `checkout.session.completed` | Creates the order: `PAID` (stock decreased) if paid, else `PENDING` |
+| `checkout.session.async_payment_succeeded` | `PENDING` → `PAID` and decreases the stock (creates the order if it does not exist yet) |
+| `checkout.session.async_payment_failed` | `PENDING` → `CANCELLED` (no stock change) |
+| `checkout.session.expired` | Logged only: an unpaid, expired session has no order |
+| `charge.refunded` (full) | → `REFUNDED` (stock not restored) |
+| `charge.refunded` (partial) | Status unchanged, `needsReview: true` |
+| `charge.dispute.created` | `needsReview: true` |
+| `payment_intent.payment_failed` | Logged only (happens during checkout, before any order exists) |
+
+### Catalog events
+
+| Event | Effect |
+|---|---|
+| `product.updated` | Logged only for now, no effect on orders |
+| `product.deleted` | Logged only for now, no effect on orders |
+| `price.created` | Logged only for now, no effect on orders |
+
+The table lives in `src/resources/stripe/webhooks/handlers.ts`. To handle a new event, add it there
+**and** to the `stripe:listen` script (a test checks that they stay in sync).
+
+## Order status flow
+
+```
+PENDING → PAID → SHIPPED → DELIVERED
+PENDING → CANCELLED
+PAID    → REFUNDED
+```
+
+`SHIPPED` and `DELIVERED` are set by the admin in ecom-app; all other statuses come from Stripe events.
+
+## Design decisions
+
+- One order per Checkout Session: `stripeSessionId` is unique, duplicate events are skipped.
+- Line items are matched by Stripe **product** id (not price id); prices are taken from Stripe.
+- The order and the stock change are saved in one transaction.
+- Stock is decreased only when the payment is confirmed (`PAID`).
+- Every status update requires the current status, so repeated or late events change nothing.
+- Events may arrive out of order (e.g. `async_payment_succeeded` before `completed`).
+- A refund does not restore stock: it does not mean the item came back (the admin fixes stock by hand).
+- Negative stock, unknown products, partial refunds and disputes set `needsReview`.
+
+## Database
+
+The service shares the **MongoDB Atlas** database with ecom-app (same `DATABASE_URL`).
+
+`prisma/schema.prisma` is a copy of the models this service needs (Product, Order, the enums and the
+embedded types), **without the User model**. ecom-app owns the schema.
+
+When a model changes in ecom-app:
+
+1. Copy the changed blocks into `prisma/schema.prisma` unchanged.
+2. Run `npx prisma generate`.
+3. Run the tests (`npm test`).
+
+**Never run `prisma db push` from this repository**: the schema and its indexes are managed from ecom-app.
+
+`npx prisma studio` opens a browser view of the data.
+
+## Environment variables
+
+| Variable | Purpose | Where to get it |
 |---|---|---|
-| `checkout.session.completed` | checkout | Fulfill the order (if paid) |
-| `checkout.session.async_payment_succeeded` | checkout | Fulfill a delayed payment |
-| `checkout.session.async_payment_failed` | checkout | Mark the order as failed |
-| `checkout.session.expired` | checkout | Clean up an abandoned checkout |
-| `charge.refunded` | payments | Mark the order as refunded |
-| `payment_intent.payment_failed` | payments | Record the failed payment |
-| `charge.dispute.created` | payments | Alert the admin about a dispute |
-| `product.updated` | catalog | Sync the product (via `metadata.mongoId`) |
-| `product.deleted` | catalog | Deactivate the product |
-| `price.created` | catalog | Sync the new price |
+| `PORT` | HTTP port (default `8000`) | Your choice; hosting platforms set it |
+| `NODE_ENV` | `development` or `production` (default `development`) | Your choice |
+| `STRIPE_SECRET_KEY` | Stripe API key (`sk_test_...`) | Stripe Dashboard → Developers → API keys (test mode) |
+| `STRIPE_WEBHOOK_SECRET` | Verifies webhook signatures (`whsec_...`) | Local: printed by `stripe listen`. Production: the webhook endpoint's signing secret |
+| `DATABASE_URL` | MongoDB connection string | The same value as in ecom-app (MongoDB Atlas) |
+| `APP_ID` | Name shown in the logs (default `app`) | Your choice, e.g. `ecom-backend` |
+| `LOG_LEVEL` | Pino log level (default `info`; `silent` in tests) | Your choice: `debug`, `info`, `warn`... |
 
-The table lives in `src/resources/stripe/webhooks/handlers.ts`. To handle a new event,
-add it there **and** to the `stripe:listen` script (a test checks they stay in sync).
+`PORT`, `NODE_ENV` and the three required values are read by `src/common/config.ts`; the app refuses to
+start if `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` or `DATABASE_URL` is missing or malformed.
+`APP_ID` and `LOG_LEVEL` are read by `src/common/logger.ts`.
 
-## Project structure
+## Run locally
 
-```
-src/
-  app.ts                         Express app (helmet, routes, error handling)
-  server.ts                      Starts the server
-  common/                        env, config (fail-fast), logger, stripe client
-  middlewares/                   unknownEndpoint, errorHandler
-  resources/stripe/webhooks/     routes, controller, event → handler table
-  services/
-    checkout/                    fulfillCheckout + checkout session events
-    payments/                    refunds, failed payments, disputes
-    catalog/                     product and price sync
-tests/
-  setup-env.ts                   Fake env values for tests
-  __tests__/                     health, webhooks, checkout service
-```
-
-## Getting started
-
-Requirements: Node.js 20+, a Stripe account (test mode) and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
+Requirements: Node.js 20+, a Stripe account in test mode and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
 
 ```bash
 npm install
-cp .env.example .env
-```
-
-Fill in `.env`:
-
-| Variable | Where to get it |
-|---|---|
-| `STRIPE_SECRET_KEY` | Stripe Dashboard → Developers → API keys (`sk_test_...`) |
-| `STRIPE_WEBHOOK_SECRET` | `stripe listen --print-secret` (`whsec_...`) |
-
-The app refuses to start if one of them is missing.
-
-## Running locally with Stripe CLI
-
-```bash
-# Terminal 1: the API
+cp .env.example .env     # then fill in the values
 npm run dev
 
-# Terminal 2: forward Stripe events to the API
-stripe login          # once
+# In a second terminal
+stripe login             # once
 npm run stripe:listen
-
-# Terminal 3: send test events
-stripe trigger checkout.session.completed
-stripe trigger charge.refunded
-stripe trigger payment_intent.payment_failed
 ```
 
-Or pay in the MiniCommerce app with test card `4242 4242 4242 4242`.
+`npm run stripe:listen` forwards exactly the events in the handler table to
+`localhost:8000/v1/stripe/webhooks` (a test keeps the script and the table in sync).
+It prints a `whsec_...` value: put it in `STRIPE_WEBHOOK_SECRET` and restart the server.
 
-## Tests
+## Scripts
+
+| Script | What it does |
+|---|---|
+| `npm run dev` | Starts the server with nodemon (TypeScript, auto-restart) |
+| `npm run build` | Compiles to `dist/` |
+| `npm start` | Runs the compiled server (`dist/server.js`) |
+| `npm run lint` | ESLint + Prettier checks |
+| `npm test` | Unit tests (Jest) |
+
+Never run `prisma db push` from this repository (see [Database](#database)).
+
+## Testing
+
+Unit tests mock Prisma and Stripe: no network, no database and no real keys are needed. Valid webhook
+signatures are generated locally with `stripe.webhooks.generateTestHeaderString`.
 
 ```bash
 npm test
 npm run test-coverage
 ```
 
-Tests need no network, no Stripe CLI and no real keys: valid signatures are generated locally
-with `stripe.webhooks.generateTestHeaderString`, and Stripe calls are mocked.
+### Manual check
 
-## Production webhook (later)
+With `npm run dev`, `npm run stripe:listen` and ecom-app running:
 
-1. Deploy the API.
-2. Stripe Dashboard → Developers → Webhooks → **Add endpoint**: `https://<your-domain>/v1/stripe/webhooks`
-3. Subscribe only to the events in the table above.
-4. Put that endpoint's signing secret in `STRIPE_WEBHOOK_SECRET` on the server.
-   It is **different** from the CLI secret.
+- [ ] A purchase with test card `4242 4242 4242 4242` creates a `PAID` order and decreases the stock.
+- [ ] `stripe events resend evt_...` (the `checkout.session.completed` event) creates no second order.
+- [ ] A partial refund in the Stripe Dashboard sets `needsReview: true` (status stays `PAID`).
+- [ ] Refunding the rest sets the order to `REFUNDED` (stock unchanged).
+- [ ] A request with a fake signature returns `400`:
+      `curl -i -X POST localhost:8000/v1/stripe/webhooks -H "Stripe-Signature: t=1,v1=fake" -d "{}"`
 
 ## Security notes
 
 - Every webhook is signature-verified; there is no way to skip it.
-- The webhook route reads the raw body itself (`express.raw`), so the signature stays valid.
-- No customer personal data is logged; only IDs, amounts and event types.
-- `.env` is never committed; `.env.example` holds placeholders only.
+- No customer personal data (email, name, address) is logged; only ids, amounts and statuses.
+- `.env` is never committed; `.env.example` has empty values only.
