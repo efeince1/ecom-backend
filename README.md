@@ -77,8 +77,26 @@ Fill in `.env`:
 |---|---|
 | `STRIPE_SECRET_KEY` | Stripe Dashboard → Developers → API keys (`sk_test_...`) |
 | `STRIPE_WEBHOOK_SECRET` | `stripe listen --print-secret` (`whsec_...`) |
+| `DATABASE_URL` | The same MongoDB Atlas connection string as ecom-app (`mongodb+srv://...`) |
 
 The app refuses to start if one of them is missing.
+
+## Database
+
+The backend shares the **MongoDB Atlas** database with ecom-app (same `DATABASE_URL`).
+
+`prisma/schema.prisma` is a copy of the models this backend needs (Product, Order, the enums and the
+embedded types). **ecom-app owns the schema.**
+
+When a model changes in ecom-app:
+
+1. Copy the changed blocks into `prisma/schema.prisma` unchanged.
+2. Run `npx prisma generate`.
+3. Run the tests (`npm test`).
+
+Never run `prisma db push` from this repo: the indexes are created from ecom-app.
+
+`npx prisma studio` opens a browser view of the data.
 
 ## Running locally with Stripe CLI
 
