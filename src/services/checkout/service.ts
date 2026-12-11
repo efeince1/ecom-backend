@@ -152,18 +152,62 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
 }
 
 async function handleAsyncPaymentSucceeded(session: Stripe.Checkout.Session) {
-  await fulfillCheckout(session.id)
+  const sessionId = session.id
+
+  const result = await prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({
+      where: { stripeSessionId: sessionId },
+      select: { id: true, status: true, items: true },
+    })
+    // Events can arrive out of order: the order is created below, outside this transaction
+    if (!order) return 'missing' as const
+
+    // Only a PENDING order becomes PAID: a repeated event changes nothing
+    const { count } = await tx.order.updateMany({
+      where: { id: order.id, status: 'PENDING' },
+      data: { status: 'PAID' },
+    })
+    if (count === 0) return 'unchanged' as const
+
+    // The stock is decreased now that the payment went through (placeholder items are skipped)
+    const needsReview = await decrementStock(tx, order.items)
+    if (needsReview) {
+      await tx.order.update({ where: { id: order.id }, data: { needsReview: true } })
+    }
+    return { orderId: order.id, needsReview }
+  })
+
+  if (result === 'missing') {
+    // The session is paid now, so the order is created as PAID and the stock is decreased
+    await fulfillCheckout(sessionId)
+  } else if (result === 'unchanged') {
+    logger.info({ sessionId }, 'Order is not pending anymore, skipping')
+  } else {
+    logger.info({ orderId: result.orderId, sessionId, needsReview: result.needsReview }, 'Delayed payment confirmed')
+  }
 }
 
 async function handleAsyncPaymentFailed(session: Stripe.Checkout.Session) {
-  logger.warn({ sessionId: session.id, userId: session.metadata?.auth0UserId }, 'Delayed payment failed (placeholder)')
+  const sessionId = session.id
+
+  // No stock change: the stock is only decreased once an order is PAID
+  const { count } = await prisma.order.updateMany({
+    where: { stripeSessionId: sessionId, status: 'PENDING' },
+    data: { status: 'CANCELLED' },
+  })
+
+  if (count === 1) {
+    logger.info({ sessionId }, 'Order cancelled after a failed delayed payment')
+  } else {
+    logger.info({ sessionId }, 'Delayed payment failed, no pending order to cancel')
+  }
   // TODO (email): tell the customer that the payment failed and how to try again
 }
 
 async function handleCheckoutExpired(session: Stripe.Checkout.Session) {
   logger.info(
     { sessionId: session.id, userId: session.metadata?.auth0UserId },
-    'Checkout session expired without payment (placeholder)',
+    'Checkout session expired without payment',
   )
   // TODO (admin): count abandoned checkouts; release stock if we reserve it at checkout
 }
