@@ -27,6 +27,7 @@
     "express": "^4.19.2",
     "helmet": "^7.1.0",
     "pino": "^8.19.0",
+    "resend": "^6.44.0",
     "stripe": "^22.6.2"
   },
   "devDependencies": {
