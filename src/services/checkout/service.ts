@@ -1,8 +1,9 @@
-import { Currency, OrderStatus, Prisma } from '@prisma/client'
+import { Currency, Order, OrderStatus, Prisma } from '@prisma/client'
 import Stripe from 'stripe'
 import logger from '../../common/logger'
 import prisma from '../../common/prisma'
 import stripe from '../../common/stripe'
+import orderConfirmationService from '../email/order-confirmation'
 
 // Order items keep a productId even when the product no longer exists: this placeholder marks them
 export const UNKNOWN_PRODUCT_ID = '000000000000000000000000'
@@ -37,6 +38,19 @@ function toCurrency(currency: string | null): Currency {
     throw new Error(`Unsupported currency: ${currency}`)
   }
   return upper as Currency
+}
+
+/**
+ * For a repeated event: sends the confirmation email if an earlier attempt failed.
+ * Never throws: the order is already saved, so the webhook must still succeed.
+ */
+async function retryOrderConfirmation(sessionId: string) {
+  try {
+    const order = await prisma.order.findUnique({ where: { stripeSessionId: sessionId }, select: { id: true } })
+    if (order) await orderConfirmationService.sendOrderConfirmation(order.id)
+  } catch {
+    logger.warn({ sessionId }, 'Could not load the order to retry its confirmation email')
+  }
 }
 
 /**
@@ -112,8 +126,9 @@ async function fulfillCheckout(sessionId: string) {
     needsReview,
   }
 
+  let order: Order
   try {
-    const order = await prisma.$transaction(async (tx) => {
+    order = await prisma.$transaction(async (tx) => {
       const created = await tx.order.create({ data })
 
       // Delayed payments decrease the stock later, when the payment succeeds
@@ -122,28 +137,30 @@ async function fulfillCheckout(sessionId: string) {
       }
       return created
     })
-
-    logger.info(
-      {
-        orderId: order.id,
-        sessionId,
-        items: items.length,
-        amountTotal: order.amountTotal,
-        status: order.status,
-        needsReview: order.needsReview,
-      },
-      'Order created',
-    )
   } catch (error) {
     // Unique stripeSessionId: the order was already saved by an earlier delivery of this event
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       logger.info({ sessionId }, 'Order already exists, skipping')
+      await retryOrderConfirmation(sessionId)
       return
     }
     throw error
   }
 
-  // TODO (email): send an order confirmation to session.customer_details?.email
+  logger.info(
+    {
+      orderId: order.id,
+      sessionId,
+      items: items.length,
+      amountTotal: order.amountTotal,
+      status: order.status,
+      needsReview: order.needsReview,
+    },
+    'Order created',
+  )
+
+  // After the commit: a network request must not hold the transaction open
+  if (status === 'PAID') await orderConfirmationService.sendOrderConfirmation(order.id)
 }
 
 async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
@@ -184,6 +201,7 @@ async function handleAsyncPaymentSucceeded(session: Stripe.Checkout.Session) {
     logger.info({ sessionId }, 'Order is not pending anymore, skipping')
   } else {
     logger.info({ orderId: result.orderId, sessionId, needsReview: result.needsReview }, 'Delayed payment confirmed')
+    await orderConfirmationService.sendOrderConfirmation(result.orderId)
   }
 }
 

@@ -3,6 +3,7 @@ import stripe from '../../src/common/stripe'
 import logger from '../../src/common/logger'
 import prisma from '../../src/common/prisma'
 import checkoutService from '../../src/services/checkout/service'
+import orderConfirmationService from '../../src/services/email/order-confirmation'
 
 // Replace the Stripe client, the logger and Prisma: no network, no database
 jest.mock('../../src/common/stripe', () => ({
@@ -24,6 +25,13 @@ jest.mock('../../src/common/prisma', () => {
   return { __esModule: true, default: client }
 })
 
+// The email has its own tests: here we only check when it is sent
+jest.mock('../../src/services/email/order-confirmation', () => ({
+  __esModule: true,
+  default: { sendOrderConfirmation: jest.fn() },
+}))
+
+const sendOrderConfirmation = jest.mocked(orderConfirmationService.sendOrderConfirmation)
 const retrieveSession = jest.mocked(stripe.checkout.sessions.retrieve)
 const db = jest.mocked(prisma, { shallow: false })
 
@@ -324,5 +332,115 @@ describe('checkoutService.handleAsyncPaymentFailed', () => {
     await checkoutService.handleAsyncPaymentFailed({ id: 'cs_test_1' } as never)
 
     expect(logger.info).not.toHaveBeenCalledWith(expect.anything(), 'Order cancelled after a failed delayed payment')
+  })
+})
+
+describe('order confirmation email', () => {
+  const duplicateError = new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+    code: 'P2002',
+    clientVersion: 'test',
+  })
+
+  // Records when the transaction ends and when the email is sent
+  function recordOrderOfEvents() {
+    const events: string[] = []
+    db.$transaction.mockImplementationOnce((async (callback: (tx: unknown) => Promise<unknown>) => {
+      const result = await callback(db)
+      events.push('committed')
+      return result
+    }) as never)
+    sendOrderConfirmation.mockImplementationOnce(async () => {
+      events.push('email')
+    })
+    return events
+  }
+
+  test('is sent for a paid order, after the transaction has committed', async () => {
+    const events = recordOrderOfEvents()
+    retrieveSession.mockResolvedValueOnce(paidSession() as never)
+
+    await checkoutService.fulfillCheckout('cs_test_1')
+
+    expect(sendOrderConfirmation).toHaveBeenCalledTimes(1)
+    expect(sendOrderConfirmation).toHaveBeenCalledWith('order_1')
+    expect(events).toEqual(['committed', 'email'])
+  })
+
+  test('is not sent for a PENDING order', async () => {
+    retrieveSession.mockResolvedValueOnce(paidSession({ payment_status: 'unpaid' }) as never)
+
+    await checkoutService.fulfillCheckout('cs_test_1')
+
+    expect(db.order.create).toHaveBeenCalled()
+    expect(sendOrderConfirmation).not.toHaveBeenCalled()
+  })
+
+  test('is not sent when the order could not be saved', async () => {
+    retrieveSession.mockResolvedValueOnce(paidSession() as never)
+    db.$transaction.mockRejectedValueOnce(new Error('Database is down'))
+
+    await expect(checkoutService.fulfillCheckout('cs_test_1')).rejects.toThrow('Database is down')
+
+    expect(sendOrderConfirmation).not.toHaveBeenCalled()
+  })
+
+  test('is tried again for a duplicate event', async () => {
+    retrieveSession.mockResolvedValueOnce(paidSession() as never)
+    db.$transaction.mockRejectedValueOnce(duplicateError)
+    db.order.findUnique.mockResolvedValueOnce({ id: 'order_1' } as never)
+
+    await checkoutService.fulfillCheckout('cs_test_1')
+
+    expect(db.order.findUnique).toHaveBeenCalledWith({
+      where: { stripeSessionId: 'cs_test_1' },
+      select: { id: true },
+    })
+    expect(sendOrderConfirmation).toHaveBeenCalledWith('order_1')
+  })
+
+  test('does not fail a duplicate event when the order cannot be loaded for the email', async () => {
+    retrieveSession.mockResolvedValueOnce(paidSession() as never)
+    db.$transaction.mockRejectedValueOnce(duplicateError)
+    db.order.findUnique.mockRejectedValueOnce(new Error('Database is down'))
+
+    await expect(checkoutService.fulfillCheckout('cs_test_1')).resolves.toBeUndefined()
+  })
+
+  test('is sent when a delayed payment succeeds, after the transaction has committed', async () => {
+    const events = recordOrderOfEvents()
+    db.order.findUnique.mockResolvedValueOnce({ id: 'order_1', status: 'PENDING', items: [] } as never)
+    db.order.updateMany.mockResolvedValueOnce({ count: 1 } as never)
+
+    await checkoutService.handleAsyncPaymentSucceeded({ id: 'cs_test_1' } as never)
+
+    expect(sendOrderConfirmation).toHaveBeenCalledWith('order_1')
+    expect(events).toEqual(['committed', 'email'])
+  })
+
+  test('is not sent when the delayed payment changed nothing', async () => {
+    db.order.findUnique.mockResolvedValueOnce({ id: 'order_1', status: 'CANCELLED', items: [] } as never)
+    db.order.updateMany.mockResolvedValueOnce({ count: 0 } as never)
+
+    await checkoutService.handleAsyncPaymentSucceeded({ id: 'cs_test_1' } as never)
+
+    expect(sendOrderConfirmation).not.toHaveBeenCalled()
+  })
+
+  test('does not change the webhook result when the email fails', async () => {
+    // The real function, whose claim fails in the database: the webhook must still succeed
+    const actual = jest.requireActual<{ default: typeof orderConfirmationService }>(
+      '../../src/services/email/order-confirmation',
+    )
+    sendOrderConfirmation.mockImplementationOnce(actual.default.sendOrderConfirmation)
+    retrieveSession.mockResolvedValueOnce(paidSession() as never)
+    db.order.updateMany.mockRejectedValueOnce(new Error('Database is down'))
+
+    await expect(checkoutService.handleCheckoutCompleted({ id: 'cs_test_1' } as never)).resolves.toBeUndefined()
+
+    expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({ orderId: 'order_1' }), 'Order created')
+    expect(logger.error).toHaveBeenCalledWith(
+      { orderId: 'order_1', errorName: 'Error' },
+      'Order confirmation failed unexpectedly',
+    )
   })
 })
