@@ -19,6 +19,7 @@
     "prettier:fix": "prettier --write src/**/*.ts",
     "prepare": "husky",
     "stripe:listen": "stripe listen --forward-to localhost:8000/v1/stripe/webhooks --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,checkout.session.expired,charge.refunded,payment_intent.payment_failed,charge.dispute.created,product.updated,product.deleted,price.created",
+    "email:preview": "ts-node scripts/preview-order-email.ts",
     "postinstall": "prisma generate"
   },
   "dependencies": {
@@ -27,6 +28,7 @@
     "express": "^4.19.2",
     "helmet": "^7.1.0",
     "pino": "^8.19.0",
+    "resend": "^6.44.0",
     "stripe": "^22.6.2"
   },
   "devDependencies": {
