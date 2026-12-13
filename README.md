@@ -1,7 +1,7 @@
 # ecom-backend
 
 The **Stripe webhook service** of MiniCommerce (Express 4 + TypeScript).
-It verifies Stripe events and writes orders and stock to MongoDB.
+It verifies Stripe events, writes orders and stock to MongoDB and emails the order confirmation.
 
 The Next.js app (ecom-app) owns the database schema. This service uses the **same MongoDB
 database** through a copy of the models it needs.
@@ -23,8 +23,8 @@ database** through a copy of the models it needs.
 
 | Event | Effect on the order |
 |---|---|
-| `checkout.session.completed` | Creates the order: `PAID` (stock decreased) if paid, else `PENDING` |
-| `checkout.session.async_payment_succeeded` | `PENDING` → `PAID` and decreases the stock (creates the order if it does not exist yet) |
+| `checkout.session.completed` | Creates the order: `PAID` (stock decreased, confirmation email sent) if paid, else `PENDING` (no email) |
+| `checkout.session.async_payment_succeeded` | `PENDING` → `PAID`, decreases the stock and sends the confirmation email (creates the order if it does not exist yet) |
 | `checkout.session.async_payment_failed` | `PENDING` → `CANCELLED` (no stock change) |
 | `checkout.session.expired` | Logged only: an unpaid, expired session has no order |
 | `charge.refunded` (full) | → `REFUNDED` (stock not restored) |
@@ -64,6 +64,28 @@ PAID    → REFUNDED
 - A refund does not restore stock: it does not mean the item came back (the admin fixes stock by hand).
 - Negative stock, unknown products, partial refunds and disputes set `needsReview`.
 
+## Order confirmation email
+
+Sent with [Resend](https://resend.com) when an order is `PAID`: right after a card payment, or when a
+delayed payment succeeds. `PENDING` and `CANCELLED` orders get no email.
+
+- **One email per order.** Before sending, the service claims the order by filling
+  `confirmationEmailSentAt` in one atomic update that only matches an empty field (`null`, or never
+  written: in MongoDB these are two different cases). Of two simultaneous events, only one gets the claim.
+  If sending fails, the claim is released.
+- **Second lock:** the Resend idempotency key `order-confirmation/<orderId>`.
+- **The webhook result never depends on the email.** The email is sent after the order is committed, and a
+  failure is only logged. To retry it, resend the `checkout.session.completed` event (also for a delayed
+  payment): `stripe events resend evt_...`
+- **Trade-off: at most once.** If the server crashes between the claim and the send, the customer gets no
+  email, but never two.
+- **Limitation:** with Resend's test domain (`onboarding@resend.dev`), emails are delivered only to the
+  Resend account owner's address. Other recipients get a `403`, which is logged. With a verified domain,
+  only `EMAIL_FROM` changes.
+
+`npm run email:preview` writes a sample email to `tmp/` (HTML and plain text). It needs no `.env` and
+sends nothing.
+
 ## Database
 
 The service shares the **MongoDB Atlas** database with ecom-app (same `DATABASE_URL`).
@@ -90,12 +112,15 @@ When a model changes in ecom-app:
 | `STRIPE_SECRET_KEY` | Stripe API key (`sk_test_...`) | Stripe Dashboard → Developers → API keys (test mode) |
 | `STRIPE_WEBHOOK_SECRET` | Verifies webhook signatures (`whsec_...`) | Local: printed by `stripe listen`. Production: the webhook endpoint's signing secret |
 | `DATABASE_URL` | MongoDB connection string | The same value as in ecom-app (MongoDB Atlas) |
+| `RESEND_API_KEY` | Resend API key (`re_...`) | Resend Dashboard → API Keys |
+| `EMAIL_FROM` | Sender of the emails, e.g. `MiniCommerce <onboarding@resend.dev>` | Resend's test domain, or your verified domain |
+| `APP_BASE_URL` | Public URL of ecom-app, used for the links in emails | Local: `http://localhost:3000`. Production: the deployed ecom-app |
 | `APP_ID` | Name shown in the logs (default `app`) | Your choice, e.g. `ecom-backend` |
 | `LOG_LEVEL` | Pino log level (default `info`; `silent` in tests) | Your choice: `debug`, `info`, `warn`... |
 
-`PORT`, `NODE_ENV` and the three required values are read by `src/common/config.ts`; the app refuses to
-start if `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` or `DATABASE_URL` is missing or malformed.
-`APP_ID` and `LOG_LEVEL` are read by `src/common/logger.ts`.
+`APP_ID` and `LOG_LEVEL` are read by `src/common/logger.ts`, all others by `src/common/config.ts`.
+Only `PORT`, `NODE_ENV`, `APP_ID` and `LOG_LEVEL` are optional: the app refuses to start if any other
+variable is missing or malformed.
 
 ## Run locally
 
@@ -124,12 +149,13 @@ It prints a `whsec_...` value: put it in `STRIPE_WEBHOOK_SECRET` and restart the
 | `npm start` | Runs the compiled server (`dist/server.js`) |
 | `npm run lint` | ESLint + Prettier checks |
 | `npm test` | Unit tests (Jest) |
+| `npm run email:preview` | Writes a sample order confirmation email to `tmp/` |
 
 Never run `prisma db push` from this repository (see [Database](#database)).
 
 ## Testing
 
-Unit tests mock Prisma and Stripe: no network, no database and no real keys are needed. Valid webhook
+Unit tests mock Prisma, Stripe and Resend: no network, no database and no real keys are needed. Valid webhook
 signatures are generated locally with `stripe.webhooks.generateTestHeaderString`.
 
 ```bash
