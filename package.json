@@ -5,6 +5,9 @@
   "main": "dist/server.js",
   "author": "İbrahim Efe İnce",
   "license": "ISC",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "nodemon src/server.ts | npx pino-pretty",
     "start": "node dist/server.js | npx pino-pretty",

@@ -124,7 +124,7 @@ variable is missing or malformed.
 
 ## Run locally
 
-Requirements: Node.js 20+, a Stripe account in test mode and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
+Requirements: Node.js 22, a Stripe account in test mode and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
 
 ```bash
 npm install
@@ -173,6 +173,56 @@ With `npm run dev`, `npm run stripe:listen` and ecom-app running:
 - [ ] Refunding the rest sets the order to `REFUNDED` (stock unchanged).
 - [ ] A request with a fake signature returns `400`:
       `curl -i -X POST localhost:8000/v1/stripe/webhooks -H "Stripe-Signature: t=1,v1=fake" -d "{}"`
+
+## Deployment
+
+Live on [Render](https://render.com): https://minicommerce-backend.onrender.com (`GET /ping` → `pong`).
+
+The free plan sleeps after 15 minutes without traffic, so the first request can take up to about a
+minute. If a webhook times out meanwhile, Stripe retries it.
+
+### Render settings
+
+| Setting | Value |
+|---|---|
+| Type | Web Service, Node 22 |
+| Build command | `npm ci --include=dev && npm run build` |
+| Start command | `node dist/server.js` |
+| Health check path | `/ping` |
+| Auto deploy | From `main` |
+
+`--include=dev` is required: with `NODE_ENV=production`, npm skips the devDependencies, and the build
+needs `tsc` from there.
+
+### Environment variables in Render
+
+The same names as in [Environment variables](#environment-variables), except `PORT`, which Render sets.
+These differ from the local values:
+
+- `NODE_ENV`: `production`
+- `APP_BASE_URL`: the storefront, `https://ecom-app-sandy-one.vercel.app`
+- `RESEND_API_KEY`: a separate key for production
+- `STRIPE_WEBHOOK_SECRET`: the signing secret of the Stripe webhook endpoint, not the one printed by the CLI
+
+### Stripe webhook endpoint
+
+Created in the Stripe Dashboard, in test mode:
+
+- URL: `https://minicommerce-backend.onrender.com/v1/stripe/webhooks`
+- Events: the same 10 as in the `stripe:listen` script
+- Payload style: snapshot (the handlers need the full object, not a thin event)
+
+Its signing secret goes into `STRIPE_WEBHOOK_SECRET` in Render.
+
+### MongoDB Atlas
+
+Network Access must allow connections from Render. The free plan has no fixed outbound IP addresses.
+
+### Good to know
+
+- Do not run `npm run stripe:listen` during live tests: the local service would handle the same events and
+  write to the same database.
+- Logs are JSON and contain no customer data: errors are serialized without request bodies.
 
 ## Security notes
 
