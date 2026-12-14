@@ -124,7 +124,7 @@ variable is missing or malformed.
 
 ## Run locally
 
-Requirements: Node.js 20+, a Stripe account in test mode and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
+Requirements: Node.js 22, a Stripe account in test mode and the [Stripe CLI](https://docs.stripe.com/stripe-cli).
 
 ```bash
 npm install
