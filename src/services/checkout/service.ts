@@ -219,7 +219,7 @@ async function handleAsyncPaymentFailed(session: Stripe.Checkout.Session) {
   } else {
     logger.info({ sessionId }, 'Delayed payment failed, no pending order to cancel')
   }
-  // TODO (email): tell the customer that the payment failed and how to try again
+  // Possible next step: email the customer that the payment failed and how to try again
 }
 
 async function handleCheckoutExpired(session: Stripe.Checkout.Session) {
@@ -227,7 +227,8 @@ async function handleCheckoutExpired(session: Stripe.Checkout.Session) {
     { sessionId: session.id, userId: session.metadata?.auth0UserId },
     'Checkout session expired without payment',
   )
-  // TODO (admin): count abandoned checkouts; release stock if we reserve it at checkout
+  // Not implemented on purpose: stock is not reserved at checkout, so an expired session has nothing to release.
+  // Possible next step: count abandoned checkouts for the admin.
 }
 
 export default {
