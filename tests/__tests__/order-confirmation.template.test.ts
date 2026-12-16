@@ -40,7 +40,7 @@ describe('buildOrderConfirmationEmail', () => {
     expect(content).toContain('€39.98')
     expect(content).toContain('Shirt')
     expect(content).toContain('1 × €9.99')
-    for (const line of ['Main Street 1', 'Floor 2', '10115 Berlin', 'DE']) {
+    for (const line of ['Main Street 1', 'Floor 2', '10115 Berlin', 'Germany']) {
       expect(content).toContain(line)
     }
     expect(content).toContain('You receive this email because you placed an order at MiniCommerce.')
@@ -97,9 +97,28 @@ describe('buildOrderConfirmationEmail', () => {
       shippingAddress: { line1: 'Main Street 1', line2: null, city: '', postalCode: '', country: 'DE' },
     })
 
-    expect(html).toContain('Jane Doe<br>Main Street 1<br>DE</p>')
-    expect(text).toContain('Jane Doe\nMain Street 1\nDE\n')
+    expect(html).toContain('Jane Doe<br>Main Street 1<br>Germany</p>')
+    expect(text).toContain('Jane Doe\nMain Street 1\nGermany\n')
     expect(html + text).not.toMatch(/undefined|null/)
+  })
+
+  // Same rules as the storefront: the shop's time zone and the country by name
+  test.each(['html', 'text'] as const)('shows the Stockholm date and the country name in the %s version', (version) => {
+    const content = build({ createdAt: new Date('2026-03-10T23:30:00Z') })[version]
+
+    expect(content).toContain('11 March 2026')
+    expect(content).not.toContain('10 March 2026')
+    expect(content).toContain('Germany')
+    expect(content).not.toMatch(/\bDE\b/)
+  })
+
+  test('keeps a country it does not know as it is', () => {
+    const { html, text } = build({
+      shippingAddress: { line1: 'Main Street 1', line2: null, city: 'Berlin', postalCode: '10115', country: 'ZZ' },
+    })
+
+    expect(html).toContain('Berlin<br>ZZ</p>')
+    expect(text).toContain('Berlin\nZZ\n')
   })
 })
 

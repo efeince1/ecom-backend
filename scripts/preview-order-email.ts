@@ -6,7 +6,8 @@ import { buildOrderConfirmationEmail, OrderConfirmationData } from '../src/servi
 
 const sampleOrder: OrderConfirmationData = {
   id: '6b1bd6f090295dbbe059a519',
-  createdAt: new Date('2026-12-11T12:00:00Z'),
+  // Still 10 December in UTC, already 11 December in Stockholm: the email must show 11 December
+  createdAt: new Date('2026-12-10T23:30:00Z'),
   // Less than the sum of the items (103.97), e.g. after a discount: the email must show this amount
   amountTotal: 9897,
   currency: 'EUR',
