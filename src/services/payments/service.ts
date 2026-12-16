@@ -45,7 +45,8 @@ async function handlePaymentFailed(paymentIntent: Stripe.PaymentIntent) {
     },
     'Payment failed',
   )
-  // TODO (admin): show failed payments in the admin dashboard
+  // Logged only: a failed attempt creates no order, and the customer can try again in the same checkout.
+  // Possible next step: show failed payments in the admin dashboard.
 }
 
 // The customer disputed a payment with their bank (chargeback)
@@ -72,7 +73,8 @@ async function handleDisputeCreated(dispute: Stripe.Dispute) {
     },
     'Dispute opened, order flagged for review',
   )
-  // TODO (email): alert the admin right away: evidence must be submitted before evidenceDueBy
+  // The admin sees the order in the needs-review list in ecom-app.
+  // Possible next step: email the admin right away, as evidence must be submitted before evidenceDueBy.
 }
 
 export default {

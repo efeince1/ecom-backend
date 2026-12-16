@@ -1,4 +1,6 @@
 import type { Address, Currency, Order, OrderItem } from '@prisma/client'
+import { formatCountry } from '../../../common/countries'
+import { formatDate } from '../../../common/dates'
 import escapeHtml from '../escape-html'
 
 export type OrderConfirmationData = Pick<
@@ -9,8 +11,6 @@ export type OrderConfirmationData = Pick<
 }
 
 const FOOTER = 'You receive this email because you placed an order at MiniCommerce.'
-
-const orderDateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
 
 // Same rule as in ecom-app: "#E059A519"
 function shortOrderId(id: string) {
@@ -25,7 +25,7 @@ function formatPrice(priceCents: number, currency: Currency) {
 function addressLines(address: Address | null): string[] {
   if (!address) return []
 
-  return [address.line1, address.line2, `${address.postalCode} ${address.city}`, address.country]
+  return [address.line1, address.line2, `${address.postalCode} ${address.city}`, formatCountry(address.country)]
     .map((line) => line?.trim())
     .filter((line) => Boolean(line))
 }
@@ -36,7 +36,7 @@ function addressLines(address: Address | null): string[] {
  */
 export function buildOrderConfirmationEmail(order: OrderConfirmationData, appBaseUrl: string) {
   const orderNumber = shortOrderId(order.id)
-  const orderDate = orderDateFormat.format(order.createdAt)
+  const orderDate = formatDate(order.createdAt)
   const orderUrl = `${appBaseUrl}/orders/${order.id}`
   const shippingName = order.shippingName?.trim()
   const greeting = shippingName ? `Hello ${shippingName},` : 'Hello,'

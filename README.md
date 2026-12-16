@@ -1,47 +1,61 @@
 # ecom-backend
 
-The **Stripe webhook service** of MiniCommerce (Express 4 + TypeScript).
-It verifies Stripe events, writes orders and stock to MongoDB and emails the order confirmation.
+Stripe webhook service of MiniCommerce (Express 4 + TypeScript).
 
-The Next.js app (ecom-app) owns the database schema. This service uses the **same MongoDB
-database** through a copy of the models it needs.
+- Live: https://minicommerce-backend.onrender.com/ping (health check, returns `pong`; the service has no page at `/`)
+- Storefront and admin: [ecom-app](https://github.com/efeince1/ecom-app), live at https://ecom-app-sandy-one.vercel.app
 
-## Endpoint
+The service verifies Stripe events, writes orders and stock to MongoDB and emails the order confirmation.
+It shares the MongoDB Atlas database with ecom-app, which owns the schema.
 
-`POST /v1/stripe/webhooks`: reads the raw body, and the Stripe signature is always required.
+## How it fits
+
+```mermaid
+sequenceDiagram
+    participant Stripe
+    participant Webhook as POST /v1/stripe/webhooks
+    participant Handler as Event handler
+    participant DB as MongoDB
+    participant Resend
+
+    Stripe->>Webhook: event (raw body + Stripe-Signature)
+    Webhook->>Webhook: verify signature (400 if invalid)
+    Webhook->>Handler: event by type
+    Handler->>DB: one transaction: create order + decrease stock
+    DB-->>Handler: committed
+    Handler->>Resend: order confirmation email (at most once)
+    Resend-->>Handler: sent, or failure logged
+    Handler-->>Webhook: done
+    Webhook-->>Stripe: 200 received
+```
+
+The email is sent after the commit and before the response. It never throws, so a failed email does not
+turn into a `500`.
 
 | Situation | Response |
 |---|---|
 | Missing or invalid signature | `400` |
-| Event handled | `200 { received: true }` |
-| Event type we do not handle | `200` (so Stripe does not retry) |
+| Event handled, or an event type we do not handle | `200` (so Stripe does not retry) |
 | Handling fails (e.g. database error) | `500` (so Stripe retries the event later) |
-
-`GET /ping` is a health check that returns `pong`.
 
 ## Handled events
 
-| Event | Effect on the order |
+| Event | Effect |
 |---|---|
-| `checkout.session.completed` | Creates the order: `PAID` (stock decreased, confirmation email sent) if paid, else `PENDING` (no email) |
-| `checkout.session.async_payment_succeeded` | `PENDING` → `PAID`, decreases the stock and sends the confirmation email (creates the order if it does not exist yet) |
+| `checkout.session.completed` | Creates the order: `PAID` (stock decreased, confirmation email) if paid, else `PENDING` (no email) |
+| `checkout.session.async_payment_succeeded` | `PENDING` → `PAID`, decreases the stock, sends the email (creates the order if it does not exist yet) |
 | `checkout.session.async_payment_failed` | `PENDING` → `CANCELLED` (no stock change) |
 | `checkout.session.expired` | Logged only: an unpaid, expired session has no order |
 | `charge.refunded` (full) | → `REFUNDED` (stock not restored) |
 | `charge.refunded` (partial) | Status unchanged, `needsReview: true` |
 | `charge.dispute.created` | `needsReview: true` |
 | `payment_intent.payment_failed` | Logged only (happens during checkout, before any order exists) |
+| `product.updated` | Logged only (the catalog is managed in ecom-app) |
+| `product.deleted` | Logged only (the catalog is managed in ecom-app) |
+| `price.created` | Logged only (the catalog is managed in ecom-app) |
 
-### Catalog events
-
-| Event | Effect |
-|---|---|
-| `product.updated` | Logged only for now, no effect on orders |
-| `product.deleted` | Logged only for now, no effect on orders |
-| `price.created` | Logged only for now, no effect on orders |
-
-The table lives in `src/resources/stripe/webhooks/handlers.ts`. To handle a new event, add it there
-**and** to the `stripe:listen` script (a test checks that they stay in sync).
+The table lives in `src/resources/stripe/webhooks/handlers.ts`. A new event must be added there **and** to
+the `stripe:listen` script; a test checks that they stay in sync.
 
 ## Order status flow
 
@@ -55,72 +69,41 @@ PAID    → REFUNDED
 
 ## Design decisions
 
-- One order per Checkout Session: `stripeSessionId` is unique, duplicate events are skipped.
-- Line items are matched by Stripe **product** id (not price id); prices are taken from Stripe.
-- The order and the stock change are saved in one transaction.
-- Stock is decreased only when the payment is confirmed (`PAID`).
-- Every status update requires the current status, so repeated or late events change nothing.
-- Events may arrive out of order (e.g. `async_payment_succeeded` before `completed`).
-- A refund does not restore stock: it does not mean the item came back (the admin fixes stock by hand).
-- Negative stock, unknown products, partial refunds and disputes set `needsReview`.
-
-## Order confirmation email
-
-Sent with [Resend](https://resend.com) when an order is `PAID`: right after a card payment, or when a
-delayed payment succeeds. `PENDING` and `CANCELLED` orders get no email.
-
-- **One email per order.** Before sending, the service claims the order by filling
-  `confirmationEmailSentAt` in one atomic update that only matches an empty field (`null`, or never
-  written: in MongoDB these are two different cases). Of two simultaneous events, only one gets the claim.
-  If sending fails, the claim is released.
-- **Second lock:** the Resend idempotency key `order-confirmation/<orderId>`.
-- **The webhook result never depends on the email.** The email is sent after the order is committed, and a
-  failure is only logged. To retry it, resend the `checkout.session.completed` event (also for a delayed
-  payment): `stripe events resend evt_...`
-- **Trade-off: at most once.** If the server crashes between the claim and the send, the customer gets no
-  email, but never two.
-- **Limitation:** with Resend's test domain (`onboarding@resend.dev`), emails are delivered only to the
-  Resend account owner's address. Other recipients get a `403`, which is logged. With a verified domain,
-  only `EMAIL_FROM` changes.
-
-`npm run email:preview` writes a sample email to `tmp/` (HTML and plain text). It needs no `.env` and
-sends nothing.
-
-## Database
-
-The service shares the **MongoDB Atlas** database with ecom-app (same `DATABASE_URL`).
-
-`prisma/schema.prisma` is a copy of the models this service needs (Product, Order, the enums and the
-embedded types), **without the User model**. ecom-app owns the schema.
-
-When a model changes in ecom-app:
-
-1. Copy the changed blocks into `prisma/schema.prisma` unchanged.
-2. Run `npx prisma generate`.
-3. Run the tests (`npm test`).
-
-**Never run `prisma db push` from this repository**: the schema and its indexes are managed from ecom-app.
-
-`npx prisma studio` opens a browser view of the data.
+- **Idempotency:** one order per Checkout Session. `stripeSessionId` is unique, so a repeated event is skipped.
+- **One transaction:** the order and the stock change are saved together. Stock is decreased only when the
+  payment is confirmed (`PAID`).
+- **Current-status conditions:** every status update requires the current status in its `where` clause, so
+  repeated or late events change nothing.
+- **Out-of-order events:** `async_payment_succeeded` may arrive before `completed`; either one can create the order.
+- **Prices from Stripe:** line items are matched by Stripe **product** id, and prices are taken from Stripe.
+- **No restock on refund:** a refund does not mean the item came back; the admin fixes stock by hand.
+- **needsReview:** negative stock, unknown products, partial refunds and disputes flag the order for the
+  admin in ecom-app.
+- **At-most-once email:** before sending, the service claims the order by filling `confirmationEmailSentAt`
+  in one atomic update that only matches an empty field. If sending fails, the claim is released. The Resend
+  idempotency key `order-confirmation/<orderId>` is a second lock. The webhook result never depends on the
+  email. Trade-off: if the server crashes between the claim and the send, the customer gets no email, but
+  never two.
+- **Shop time zone and country names:** like the storefront, the email shows dates in `Europe/Stockholm`
+  ("11 March 2026") and countries by name ("DE" → "Germany"); unknown codes are shown unchanged.
 
 ## Environment variables
 
 | Variable | Purpose | Where to get it |
 |---|---|---|
-| `PORT` | HTTP port (default `8000`) | Your choice; hosting platforms set it |
-| `NODE_ENV` | `development` or `production` (default `development`) | Your choice |
+| `PORT` | HTTP port (default `8000`) | Optional; hosting platforms set it |
+| `NODE_ENV` | `development` or `production` (default `development`) | Optional |
 | `STRIPE_SECRET_KEY` | Stripe API key (`sk_test_...`) | Stripe Dashboard → Developers → API keys (test mode) |
 | `STRIPE_WEBHOOK_SECRET` | Verifies webhook signatures (`whsec_...`) | Local: printed by `stripe listen`. Production: the webhook endpoint's signing secret |
-| `DATABASE_URL` | MongoDB connection string | The same value as in ecom-app (MongoDB Atlas) |
+| `DATABASE_URL` | MongoDB connection string | The same value as in ecom-app |
 | `RESEND_API_KEY` | Resend API key (`re_...`) | Resend Dashboard → API Keys |
-| `EMAIL_FROM` | Sender of the emails, e.g. `MiniCommerce <onboarding@resend.dev>` | Resend's test domain, or your verified domain |
-| `APP_BASE_URL` | Public URL of ecom-app, used for the links in emails | Local: `http://localhost:3000`. Production: the deployed ecom-app |
-| `APP_ID` | Name shown in the logs (default `app`) | Your choice, e.g. `ecom-backend` |
-| `LOG_LEVEL` | Pino log level (default `info`; `silent` in tests) | Your choice: `debug`, `info`, `warn`... |
+| `EMAIL_FROM` | Sender, e.g. `MiniCommerce <onboarding@resend.dev>` | Resend's test domain, or a verified domain |
+| `APP_BASE_URL` | Public URL of ecom-app, for the links in emails | Local: `http://localhost:3000` |
+| `APP_ID` | Name shown in the logs (default `app`) | Optional |
+| `LOG_LEVEL` | Pino log level (default `info`) | Optional |
 
-`APP_ID` and `LOG_LEVEL` are read by `src/common/logger.ts`, all others by `src/common/config.ts`.
-Only `PORT`, `NODE_ENV`, `APP_ID` and `LOG_LEVEL` are optional: the app refuses to start if any other
-variable is missing or malformed.
+The app refuses to start if a required variable is missing or malformed. `.env.example` lists them all with
+empty values.
 
 ## Run locally
 
@@ -136,52 +119,49 @@ stripe login             # once
 npm run stripe:listen
 ```
 
-`npm run stripe:listen` forwards exactly the events in the handler table to
-`localhost:8000/v1/stripe/webhooks` (a test keeps the script and the table in sync).
-It prints a `whsec_...` value: put it in `STRIPE_WEBHOOK_SECRET` and restart the server.
+`npm run stripe:listen` forwards exactly the handled events to `localhost:8000/v1/stripe/webhooks`. It
+prints a `whsec_...` value: put it in `STRIPE_WEBHOOK_SECRET` and restart the server.
+
+### Database
+
+`prisma/schema.prisma` is a copy of the models this service needs, **without the User model**. When a model
+changes in ecom-app, copy the changed blocks unchanged, run `npx prisma generate` and run the tests.
+
+**Never run `prisma db push` from this repository**: the schema and its indexes are managed from ecom-app.
 
 ## Scripts
 
 | Script | What it does |
 |---|---|
-| `npm run dev` | Starts the server with nodemon (TypeScript, auto-restart) |
+| `npm run dev` | Starts the server with nodemon (auto-restart) |
 | `npm run build` | Compiles to `dist/` |
 | `npm start` | Runs the compiled server (`dist/server.js`) |
 | `npm run lint` | ESLint + Prettier checks |
 | `npm test` | Unit tests (Jest) |
-| `npm run email:preview` | Writes a sample order confirmation email to `tmp/` |
-
-Never run `prisma db push` from this repository (see [Database](#database)).
+| `npm run test-coverage` | Unit tests with a coverage report |
+| `npm run stripe:listen` | Forwards the handled Stripe events to the local server |
+| `npm run email:preview` | Writes a sample confirmation email to `tmp/` (HTML and text); needs no `.env`, sends nothing |
 
 ## Testing
 
-Unit tests mock Prisma, Stripe and Resend: no network, no database and no real keys are needed. Valid webhook
-signatures are generated locally with `stripe.webhooks.generateTestHeaderString`.
+94 unit tests (Jest + supertest). They mock Prisma, Stripe and Resend: no network, database or real keys
+are needed. Valid webhook signatures are generated locally with `stripe.webhooks.generateTestHeaderString`.
 
-```bash
-npm test
-npm run test-coverage
-```
+Tests run with `TZ=UTC`, like the server on Render (set in `jest.config.js`), so the shop time zone is
+really tested.
 
-### Manual check
-
-With `npm run dev`, `npm run stripe:listen` and ecom-app running:
+Manual check, with `npm run dev`, `npm run stripe:listen` and ecom-app running:
 
 - [ ] A purchase with test card `4242 4242 4242 4242` creates a `PAID` order and decreases the stock.
 - [ ] `stripe events resend evt_...` (the `checkout.session.completed` event) creates no second order.
-- [ ] A partial refund in the Stripe Dashboard sets `needsReview: true` (status stays `PAID`).
-- [ ] Refunding the rest sets the order to `REFUNDED` (stock unchanged).
-- [ ] A request with a fake signature returns `400`:
+- [ ] A partial refund sets `needsReview: true`; refunding the rest sets `REFUNDED` (stock unchanged).
+- [ ] A fake signature returns `400`:
       `curl -i -X POST localhost:8000/v1/stripe/webhooks -H "Stripe-Signature: t=1,v1=fake" -d "{}"`
 
 ## Deployment
 
-Live on [Render](https://render.com): https://minicommerce-backend.onrender.com (`GET /ping` → `pong`).
-
-The free plan sleeps after 15 minutes without traffic, so the first request can take up to about a
-minute. If a webhook times out meanwhile, Stripe retries it.
-
-### Render settings
+Live on [Render](https://render.com): https://minicommerce-backend.onrender.com/ping. Every merge to `main`
+is deployed.
 
 | Setting | Value |
 |---|---|
@@ -191,41 +171,37 @@ minute. If a webhook times out meanwhile, Stripe retries it.
 | Health check path | `/ping` |
 | Auto deploy | From `main` |
 
-`--include=dev` is required: with `NODE_ENV=production`, npm skips the devDependencies, and the build
-needs `tsc` from there.
+`--include=dev` is required: with `NODE_ENV=production`, npm skips the devDependencies, and the build needs
+`tsc`.
 
-### Environment variables in Render
+Render uses the same variables as above, except `PORT`, which Render sets. These differ from the local values:
+`NODE_ENV=production`, `APP_BASE_URL=https://ecom-app-sandy-one.vercel.app`, a separate production
+`RESEND_API_KEY`, and the endpoint's own `STRIPE_WEBHOOK_SECRET` (not the one printed by the CLI).
 
-The same names as in [Environment variables](#environment-variables), except `PORT`, which Render sets.
-These differ from the local values:
-
-- `NODE_ENV`: `production`
-- `APP_BASE_URL`: the storefront, `https://ecom-app-sandy-one.vercel.app`
-- `RESEND_API_KEY`: a separate key for production
-- `STRIPE_WEBHOOK_SECRET`: the signing secret of the Stripe webhook endpoint, not the one printed by the CLI
-
-### Stripe webhook endpoint
-
-Created in the Stripe Dashboard, in test mode:
+**Stripe webhook endpoint** (Stripe Dashboard, test mode):
 
 - URL: `https://minicommerce-backend.onrender.com/v1/stripe/webhooks`
 - Events: the same 10 as in the `stripe:listen` script
-- Payload style: snapshot (the handlers need the full object, not a thin event)
+- Payload style: snapshot (the handlers need the full object)
 
-Its signing secret goes into `STRIPE_WEBHOOK_SECRET` in Render.
+**MongoDB Atlas:** Network Access must allow connections from Render (the free plan has no fixed outbound IPs).
 
-### MongoDB Atlas
+Do not run `npm run stripe:listen` during live tests: the local service would handle the same events and
+write to the same database.
 
-Network Access must allow connections from Render. The free plan has no fixed outbound IP addresses.
-
-### Good to know
-
-- Do not run `npm run stripe:listen` during live tests: the local service would handle the same events and
-  write to the same database.
-- Logs are JSON and contain no customer data: errors are serialized without request bodies.
-
-## Security notes
+## Security
 
 - Every webhook is signature-verified; there is no way to skip it.
-- No customer personal data (email, name, address) is logged; only ids, amounts and statuses.
+- Logs are JSON and contain no customer data (email, name, address): only ids, amounts and statuses.
+  Errors are serialized without request bodies.
 - `.env` is never committed; `.env.example` has empty values only.
+
+## Known limitations
+
+- **Render free plan sleeps** after 15 minutes without traffic: the first request can take up to about a
+  minute. If a webhook times out meanwhile, Stripe retries it.
+- **Resend test domain** (`onboarding@resend.dev`): emails are delivered only to the Resend account owner's
+  address. Other recipients get a `403`, which is logged. With a verified domain, only `EMAIL_FROM` changes.
+- **Catalog events are only logged:** changes made directly in the Stripe Dashboard are not synced to MongoDB.
+- **Failed email is not retried automatically:** resend the `checkout.session.completed` event
+  (`stripe events resend evt_...`) to try again.
